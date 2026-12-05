@@ -455,6 +455,14 @@ async fn start_server(
     diag_log(&data_dir, &format!("models_dir arg = {:?}", models_dir));
     diag_log(&data_dir, &format!("process id = {}", std::process::id()));
 
+    // Remove a stale sentinel left by an older install when the user has
+    // disabled keep-running-on-close. Otherwise the watchdog can incorrectly
+    // preserve the backend after the desktop window exits.
+    if !*state.keep_running_on_close.lock().unwrap() {
+        let sentinel = data_dir.join(".keep-running");
+        let _ = std::fs::remove_file(sentinel);
+    }
+
     // Store models_dir for use on restart and future launches. An empty string
     // resets to the standard Hugging Face cache location.
     if let Some(ref dir) = models_dir {
@@ -1105,8 +1113,7 @@ async fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
         
         #[cfg(windows)]
         {
-            // Send graceful shutdown via HTTP — the server's parent-pid watchdog
-            // will also handle cleanup if this app process exits.
+            // Ask the server to shut down cleanly first.
             println!("Sending graceful shutdown via HTTP...");
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
@@ -1117,7 +1124,13 @@ async fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
                 .post(&format!("http://127.0.0.1:{}/shutdown", SERVER_PORT))
                 .send();
 
-            println!("Shutdown request sent (server watchdog will handle cleanup)");
+            // Do not leave an orphaned Python/PyInstaller process behind if
+            // the old server ignores /shutdown or its watchdog is unavailable.
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+
+            println!("Shutdown request sent and Windows process tree terminated");
         }
     }
     

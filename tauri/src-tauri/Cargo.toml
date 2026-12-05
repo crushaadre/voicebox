@@ -1,6 +1,6 @@
 [package]
 name = "voicebox"
-version = "0.5.1"
+version = "0.5.2"
 description = "Wah Gwaan local voice assistant with voice cloning, Patwah, RVC, and audio tools"
 authors = ["you"]
 license = ""
