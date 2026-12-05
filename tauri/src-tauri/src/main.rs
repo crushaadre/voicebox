@@ -196,29 +196,31 @@ fn find_voicebox_pid_on_port(port: u16) -> Option<u32> {
 /// must be present as booleans. This prevents misidentifying an unrelated
 /// service that happens to expose a `/health` endpoint.
 #[allow(dead_code)] // Used in platform-specific cfg blocks
-fn check_health(port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{}/health", port);
-    match reqwest::blocking::Client::builder()
+async fn check_health(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
+        .no_proxy()
         .build()
-    {
-        Ok(client) => match client.get(&url).send() {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    return false;
-                }
-                // Parse as JSON and validate Voicebox-specific fields
-                match resp.json::<serde_json::Value>() {
-                    Ok(body) => {
-                        body.get("status").and_then(|v| v.as_str()) == Some("healthy")
-                            && body.get("model_loaded").map(|v| v.is_boolean()).unwrap_or(false)
-                            && body.get("gpu_available").map(|v| v.is_boolean()).unwrap_or(false)
-                    }
-                    Err(_) => false,
-                }
-            }
-            Err(_) => false,
-        },
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{}/health", port))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    // Parse as JSON and validate Voicebox-specific fields
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => {
+            body.get("status").and_then(|v| v.as_str()) == Some("healthy")
+                && body.get("model_loaded").map(|v| v.is_boolean()).unwrap_or(false)
+                && body.get("gpu_available").map(|v| v.is_boolean()).unwrap_or(false)
+        }
         Err(_) => false,
     }
 }
@@ -243,10 +245,16 @@ struct ServerState {
 fn default_data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     {
-        return Ok(std::path::PathBuf::from(r"E:\Voicebox\sh.voicebox.app"));
+        // Keep the requested E-drive default when that drive exists, but do
+        // not make the application unlaunchable for users whose computer has
+        // no E: drive. Those installations fall back to the normal per-user
+        // app-data directory and can choose another folder from Settings.
+        let preferred = std::path::PathBuf::from(r"E:\Voicebox\sh.voicebox.app");
+        if std::path::Path::new(r"E:\").is_dir() {
+            return Ok(preferred);
+        }
     }
 
-    #[cfg(not(windows))]
     app.path()
         .app_data_dir()
         .map_err(|e| format!("Failed to get app data dir: {}", e))
@@ -507,7 +515,7 @@ async fn start_server(
                         // Process name doesn't contain "voicebox" — could be an external
                         // Python/uvicorn/Docker server. Verify via HTTP health check.
                         println!("Port {} in use by '{}' (PID: {}), checking if it's a Voicebox server...", SERVER_PORT, command, pid_str);
-                        if check_health(SERVER_PORT) {
+                        if check_health(SERVER_PORT).await {
                             println!("Health check passed — reusing external server on port {}", SERVER_PORT);
                             diag_log(&data_dir, "Reusing external server (health check passed)");
                             return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
@@ -542,7 +550,7 @@ async fn start_server(
             // Process name doesn't match — could be an external Python/Docker server.
             // Verify via HTTP health check before giving up.
             println!("Port {} in use by unknown process, checking if it's a Voicebox server...", SERVER_PORT);
-            if check_health(SERVER_PORT) {
+            if check_health(SERVER_PORT).await {
                 println!("Health check passed — reusing external server on port {}", SERVER_PORT);
                 diag_log(&data_dir, "Reusing external server (health check passed)");
                 return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
@@ -1115,14 +1123,15 @@ async fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
         {
             // Ask the server to shut down cleanly first.
             println!("Sending graceful shutdown via HTTP...");
-            let client = reqwest::blocking::Client::builder()
+            let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
                 .unwrap();
 
             let _ = client
                 .post(&format!("http://127.0.0.1:{}/shutdown", SERVER_PORT))
-                .send();
+                .send()
+                .await;
 
             // Do not leave an orphaned Python/PyInstaller process behind if
             // the old server ignores /shutdown or its watchdog is unavailable.
