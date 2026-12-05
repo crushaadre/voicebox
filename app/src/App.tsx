@@ -159,6 +159,13 @@ function MainApp() {
       return;
     }
 
+    // A previous installation may have persisted an old local endpoint (for
+    // example port 8000 or a backend copied from another drive). Local desktop
+    // builds own the bundled server and must start from the canonical endpoint.
+    if (useServerStore.getState().mode === 'local') {
+      useServerStore.getState().setServerUrl(getDefaultServerUrl());
+    }
+
     // Auto-start server in production
     if (serverStartingRef.current) {
       return;
